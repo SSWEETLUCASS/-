@@ -1,0 +1,105 @@
+'''
+три этапа:
+1. Удаление подов со статусом EVICTED;
+2. Удаление подов с зависимостью от родительского, к примеру looklike - driver есть свои "дети" looklike-exec-20;
+3. Перезапуск определенного деплоймента с использованием oc rollout restart "имя деплоя";
+4. Брать секреты из секмана для входа в openshift
+
+Для остального - названия пайплайнов одинаковое + все хранится в битбакете.
+'''
+def NAME_OF_PAR_PODS = params.NAME_OF_PAR_PODS   // Удаление подов-детей
+def DEPLOYMENT_NAME = params.DEPLOYMENT_NAME ?: ""   // Имя деплоймента (обязательный параметр)
+
+pipeline {
+    agent any
+    stages {
+        stage('Вход в OpenShift') {
+            steps {
+                script {
+                    echo "🔑 Вход в OpenShift..."
+                    try {
+                        withCredentials([usernamePassword(credentialsId: 'openshift-creds',
+                                                          usernameVariable: 'USERNAME',
+                                                          passwordVariable: 'PASSWORD')]) {
+                            sh """
+                                set -e
+                                oc login --server=${USERNAME} --token=${PASSWORD} --insecure-skip-tls-verify=true || { echo '❌ Ошибка входа в OpenShift'; exit 1; }
+                            """
+                        }
+                    } catch (Exception e) {
+                        error("❌ Ошибка входа в OpenShift: ${e.getMessage()}")
+                    }
+                }
+            }
+        }
+
+        stage('Удаление EVICTED подов') {
+            steps {
+                sh '''
+                    set -e
+                    echo "🧹 Удаляем Evicted поды..."
+                    oc get pods --all-namespaces --no-headers | grep "Evicted" | \
+                        awk '{print $2 " -n " $1}' | \
+                        xargs -r -I {} oc delete pod {} --grace-period=0 --force || { echo "❌ Ошибка удаления Evicted подов"; exit 1; }
+                    echo "✅ Evicted поды удалены"
+                '''
+            }
+        }
+
+        stage('Удаление дочерних подов') {
+            when {
+                expression { return params.NAME_OF_PAR_PODS?.trim() }
+            }
+            steps {
+                script {
+                    def parentName = params.NAME_OF_PAR_PODS
+                    sh """
+                        set -e
+                        echo "🧹 Ищем и удаляем дочерние поды для родителя: ${parentName}..."
+
+                        # Находим все поды, содержащие имя родителя, но исключаем сам родительский под
+                        CHILD_PODS=\$(oc get pods --all-namespaces --no-headers | grep "${parentName}" | grep -v "^${parentName}\$" | awk '{print \$2 " -n " \$1}')
+
+                        if [ -z "\$CHILD_PODS" ]; then
+                            echo "ℹ️ Дочерние поды для ${parentName} не найдены"
+                        else
+                            echo "🔍 Найдены дочерние поды:"
+                            echo "\$CHILD_PODS"
+                            echo "\$CHILD_PODS" | xargs -r -I {} oc delete pod {} --grace-period=0 --force || { echo "❌ Ошибка удаления дочерних подов для ${parentName}"; exit 1; }
+                            echo "✅ Дочерние поды для ${parentName} удалены"
+                        fi
+                    """
+                }
+            }
+        }
+
+
+
+        stage('Перезапуск деплоймента') {
+            when {
+                DEPLOYMENT_NAME != null
+            }
+            steps {
+                sh """
+                    set -e
+                    echo "🔄 Перезапускаем деплоймент: ${имя_деплоймента}..."
+                    oc rollout restart deployment/${имя_деплоймента} || { echo "❌ Ошибка перезапуска деплоймента ${имя_деплоймента}"; exit 1; }
+                    echo "✅ Деплоймент ${имя_деплоймента} перезапущен"
+                """
+            }
+        }
+    }
+
+    post {
+        always {
+            sh '''
+                set -e
+                oc logout || true
+                echo "🚪 Выход из OpenShift"
+            '''
+            script {
+                echo "🏁 Пайплайн завершён со статусом: ${currentBuild.result ?: 'SUCCESS'}"
+            }
+        }
+    }
+}
